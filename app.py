@@ -1,87 +1,129 @@
 import io
-import streamlit as st
-import speech_recognition as sr
+import logging
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from gtts import gTTS
-import pygame
-from googletrans import Translator
+from pydantic import BaseModel, Field
+from sarvamai import SarvamAI
 
-# Initialize the speech recognizer and translator
-recognizer = sr.Recognizer()
-translator = Translator()
+logger = logging.getLogger(__name__)
 
-# Initialize pygame mixer for playing audio
-pygame.mixer.init()
-
-def record_audio():
-    with sr.Microphone() as source:
-        st.write("Please speak now or enter text below...")
-        audio = recognizer.listen(source)
-        try:
-            st.write("Recognizing...")
-            text = recognizer.recognize_google(audio)
-            st.write(f"You said: {text}")
-            return text
-        except sr.UnknownValueError:
-            st.write("Google Speech Recognition could not understand audio")
-        except sr.RequestError as e:
-            st.write(f"Could not request results from Google Speech Recognition service; {e}")
-    return None
-
-def translate_text(text, target_language):
-    translation = translator.translate(text, dest=target_language)
-    st.write(f"Translated text: {translation.text}")
-    return translation.text
-
-def text_to_speech(text, language):
-    tts = gTTS(text=text, lang=language)
-    mp3_fp = io.BytesIO()
-    tts.write_to_fp(mp3_fp)
-    mp3_fp.seek(0)
-    pygame.mixer.music.load(mp3_fp)
-    pygame.mixer.music.play()
-
-st.title("BhashaLink")
-
-# Define the language options
-indian_languages = {
-    "Hindi": "hi",
-    "Bengali": "bn",
-    "Telugu": "te",
-    "Marathi": "mr",
-    "Tamil": "ta",
-    "Kannada": "kn",
-    "English": "en"
+LanguageCode = Literal["en", "hi", "mr", "bn", "kn", "te", "ta"]
+SourceLanguageCode = Literal["auto", "en", "hi", "mr", "bn", "kn", "te", "ta"]
+SARVAM_LANGUAGE_CODES = {
+    "en": "en-IN",
+    "hi": "hi-IN",
+    "mr": "mr-IN",
+    "bn": "bn-IN",
+    "kn": "kn-IN",
+    "te": "te-IN",
+    "ta": "ta-IN",
 }
 
-# UI elements for language selection
-source_language = st.selectbox("Select Source Language:", list(indian_languages.keys()))
-target_language = st.selectbox("Select Target Language:", list(indian_languages.keys()))
+app = FastAPI(title="BhashaLink API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
 
-source_language_code = indian_languages[source_language]
-target_language_code = indian_languages[target_language]
 
-# Option to choose input method (text or speech)
-input_method = st.radio("Choose Input Method:", ("Text Input", "Speech Input"))
+class TranslationRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    source_language: SourceLanguageCode
+    target_language: LanguageCode
 
-if input_method == "Text Input":
-    input_text = st.text_input("Enter Text:", "")
-    if st.button("Translate and Speak"):
-        if input_text:
-            # Translate text
-            translated_text = translate_text(input_text, target_language_code)
-            # Convert translated text to speech
-            text_to_speech(translated_text, target_language_code)
-        else:
-            st.write("Please enter some text.")
-elif input_method == "Speech Input":
-    if st.button("Start Recording"):
-        # Record audio
-        input_text = record_audio()
-        if input_text:
-            # Translate text
-            translated_text = translate_text(input_text, target_language_code)
-            # Convert translated text to speech
-            text_to_speech(translated_text, target_language_code)
 
-if st.button("Stop"):
-    pygame.mixer.music.stop()
+class SpeechRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+    language: LanguageCode
+
+
+class TranslationResponse(BaseModel):
+    translated_text: str
+
+
+@lru_cache(maxsize=1)
+def _get_sarvam_client() -> SarvamAI:
+    api_key = os.environ.get("SARVAM_API_KEY")
+    if not api_key or not api_key.strip():
+        env_file = Path(__file__).with_name(".env")
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                name, separator, value = line.partition("=")
+                if separator and name.strip() == "SARVAM_API_KEY":
+                    api_key = value.strip()
+                    if api_key:
+                        os.environ["SARVAM_API_KEY"] = api_key
+                    break
+    if not api_key or not api_key.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Sarvam translation is not configured. Set SARVAM_API_KEY in .env.",
+        )
+    return SarvamAI(api_subscription_key=api_key)
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/translate", response_model=TranslationResponse)
+def translate(request: TranslationRequest) -> TranslationResponse:
+    if request.source_language == request.target_language:
+        return TranslationResponse(translated_text=request.text)
+
+    client = _get_sarvam_client()
+    try:
+        response = client.text.translate(
+            input=request.text,
+            source_language_code=(
+                "auto"
+                if request.source_language == "auto"
+                else SARVAM_LANGUAGE_CODES[request.source_language]
+            ),
+            target_language_code=SARVAM_LANGUAGE_CODES[request.target_language],
+            model="mayura:v1",
+        )
+    except Exception as error:
+        logger.exception("Translation provider request failed")
+        raise HTTPException(
+            status_code=502,
+            detail="The translation service is unavailable. Please try again.",
+        ) from error
+
+    translated_text = response.translated_text
+    if not translated_text:
+        raise HTTPException(
+            status_code=502,
+            detail="The translation service returned an empty result.",
+        )
+    return TranslationResponse(translated_text=translated_text)
+
+
+@app.post("/api/speech")
+def generate_speech(request: SpeechRequest) -> Response:
+    audio = io.BytesIO()
+    try:
+        gTTS(text=request.text, lang=request.language).write_to_fp(audio)
+    except Exception as error:
+        logger.exception("Speech provider request failed")
+        raise HTTPException(
+            status_code=502,
+            detail="The speech service is unavailable. Please try again.",
+        ) from error
+
+    return Response(
+        content=audio.getvalue(),
+        media_type="audio/mpeg",
+        headers={"Content-Disposition": "inline; filename=translated-speech.mp3"},
+    )

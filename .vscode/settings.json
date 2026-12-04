@@ -1,0 +1,7 @@
+{
+  "python.defaultInterpreterPath": "C:\\Python314\\python.exe",
+  "python.analysis.extraPaths": [
+    "C:\\Users\\Arshita Satpute\\AppData\\Roaming\\Python\\Python314\\site-packages"
+  ],
+  "python.terminal.useEnvFile": true
+}
